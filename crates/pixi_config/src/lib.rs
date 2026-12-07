@@ -244,6 +244,24 @@ static CONFIG_OPTION_DESCRIPTIONS: &[ConfigOptionDescription] = &[
         default: "false",
     },
     ConfigOptionDescription {
+        key: "package-cache",
+        description: "Configuration for the conda package cache. Can be set as a JSON object.",
+        value_type: "table",
+        default: "(empty)",
+    },
+    ConfigOptionDescription {
+        key: "package-cache.layers",
+        description: "Ordered cache layers checked before Pixi's own package cache. An empty list clears inherited layers.",
+        value_type: "array of tables",
+        default: "(inherited)",
+    },
+    ConfigOptionDescription {
+        key: "package-cache.validation",
+        description: "Default validation for conda package cache entries.",
+        value_type: "one of `skip`, `fast`, `full`",
+        default: "(unset)",
+    },
+    ConfigOptionDescription {
         key: "pinning-strategy",
         description: "Version pinning strategy used by `pixi add`.",
         value_type: "one of `semver`, `no-pin`, `exact-version`, `latest-up`, `major`, `minor`",
@@ -1307,6 +1325,7 @@ impl ConfigCliPrompt {
 // unknown/deprecated keys (e.g. `disable-jlap`) are silently consumed
 // and surface as `serde_ignored` warnings.
 pub use rattler_config::config::index::{IndexChannelConfig, IndexConfig};
+pub use rattler_config::config::package_cache::PackageCacheConfig;
 pub use rattler_config::config::repodata_config::{RepodataChannelConfig, RepodataConfig};
 
 #[derive(Parser, Debug, Default, Clone)]
@@ -1741,6 +1760,10 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "RepodataConfig::is_empty")]
     pub repodata_config: RepodataConfig,
 
+    /// Ordered cache layers and their validation policy.
+    #[serde(default, skip_serializing_if = "PackageCacheConfig::is_default")]
+    pub package_cache: PackageCacheConfig,
+
     /// Options for the channels `pixi publish` indexes, with per-channel
     /// overrides keyed by channel URL or path.
     #[serde(default, skip_serializing_if = "IndexConfig::is_empty")]
@@ -1863,6 +1886,7 @@ impl Default for Config {
             loaded_from: Vec::new(),
             channel_config: default_channel_config(),
             repodata_config: RepodataConfig::default(),
+            package_cache: PackageCacheConfig::default(),
             index_config: IndexConfig::default(),
             pypi_config: PyPIConfig::default(),
             s3_options: S3OptionsMap::default(),
@@ -1923,6 +1947,7 @@ impl From<CommonConfig> for Config {
             }),
             mirrors: common.mirrors.into_iter().collect(),
             repodata_config: common.repodata_config,
+            package_cache: common.package_cache,
             index_config: common.index_config,
             s3_options: common.s3_options,
             concurrency: common.concurrency,
@@ -2205,7 +2230,7 @@ pub enum ConfigValidationError {
     #[error(transparent)]
     Path(#[from] ConfigPathError),
     #[error(transparent)]
-    VirtualPackageDetectors(#[from] rattler_config::config::ValidationError),
+    SharedConfig(#[from] rattler_config::config::ValidationError),
 }
 
 #[derive(thiserror::Error, miette::Diagnostic, Debug)]
@@ -2550,6 +2575,7 @@ impl Config {
 
         // Validate that all configured [cache] paths are absolute.
         self.cache.validate()?;
+        rattler_config::config::Config::validate(&self.package_cache)?;
         rattler_config::config::Config::validate(&self.virtual_package_detectors)?;
 
         Ok(())
@@ -2696,6 +2722,9 @@ impl Config {
             "index-config.write-zst",
             "mirrors",
             "offline",
+            "package-cache",
+            "package-cache.layers",
+            "package-cache.validation",
             "pinning-strategy",
             "proxy-config",
             "proxy-config.http",
@@ -2773,6 +2802,10 @@ impl Config {
                 .repodata_config
                 .merge_config(&other.repodata_config)
                 .expect("RepodataConfig::merge_config is infallible"),
+            package_cache: self
+                .package_cache
+                .merge_config(&other.package_cache)
+                .expect("PackageCacheConfig::merge_config is infallible"),
             index_config: self
                 .index_config
                 .merge_config(&other.index_config)
@@ -3095,6 +3128,32 @@ impl Config {
                     // them through the whole `index-config` table instead.
                     _ => return Err(err),
                 }
+            }
+            "package-cache" | "package-cache.layers" | "package-cache.validation" => {
+                let mut section = self.package_cache.clone();
+                match key {
+                    "package-cache.layers" => {
+                        section.layers = value
+                            .map(|s| serde_json::from_str(&s))
+                            .transpose()
+                            .map_err(invalid_value(key))?;
+                    }
+                    "package-cache.validation" => {
+                        section.validation = value
+                            .map(|s| serde_json::from_value(s.into()))
+                            .transpose()
+                            .map_err(invalid_value(key))?;
+                    }
+                    _ => {
+                        section = value
+                            .map(|s| serde_json::from_str(&s))
+                            .transpose()
+                            .map_err(invalid_value(key))?
+                            .unwrap_or_default();
+                    }
+                }
+                rattler_config::config::Config::validate(&section).map_err(invalid_value(key))?;
+                self.package_cache = section;
             }
             key if key.starts_with("repodata-config") => {
                 if key == "repodata-config" {
@@ -3542,8 +3601,13 @@ impl Config {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("./"))
         });
 
+        let package_cache = rattler::package_cache::PackageCache::from_package_cache_config(
+            &self.package_cache,
+            repodata_cache.join(pixi_consts::consts::CONDA_PACKAGE_CACHE_DIR),
+        );
         Gateway::builder()
             .with_cache_dir(repodata_cache)
+            .with_package_cache(package_cache)
             .with_channel_config(self.into())
             .with_max_concurrent_requests(self.max_concurrent_downloads())
     }
@@ -4402,6 +4466,10 @@ UNUSED = "unused"
                     addressing_style: S3AddressingStyle::VirtualHost,
                 },
             )])),
+            package_cache: PackageCacheConfig {
+                layers: Some(Vec::new()),
+                ..Default::default()
+            },
             repodata_config: RepodataConfig {
                 default: RepodataChannelConfig {
                     disable_bzip2: Some(true),
